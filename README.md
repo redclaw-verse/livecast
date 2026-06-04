@@ -87,7 +87,15 @@ Web (`web/.env`, see `.env.example`):
 
 ## Production deployment runbook
 
-LiveCast deploys across two nodes:
+Companion guides:
+
+- `DEPLOY.md` is the provider-neutral, agent-executable runbook (verification at
+  each step, what an agent can and cannot confirm).
+- `DEPLOY-HETZNER.md` is the Redclaw fleet overlay: provision on Hetzner `hel1`,
+  map Cloudflare DNS for `redclaw.dev`, reuse `redclaw-web-01` (nginx) as the
+  event host with a dedicated coturn node.
+
+The generic two-node model follows. LiveCast deploys across two nodes:
 
 - **event node** (`event.redclaw.dev`): Caddy (TLS, static SPA, reverse proxy)
   and the Node signaling server.
