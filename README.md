@@ -29,7 +29,7 @@ through the TURN relay only when a direct path cannot be established.
 ```
 server/   Node + ws signaling server (/ws, /ice, /health)
 web/      React + Vite SPA (/broadcast, /listen)
-deploy/   Caddyfile, coturn turnserver.conf, systemd unit
+deploy/   Caddyfile, coturn turnserver.conf, systemd unit, certbot deploy hook
 ```
 
 ## Quick start (local)
@@ -87,35 +87,129 @@ Web (`web/.env`, see `.env.example`):
 
 ## Production deployment runbook
 
-All on a single small VPS (Hetzner or Vultr). Follow the PRD roadmap phases.
+A single small VPS (Hetzner or Vultr) runs everything: Caddy (TLS + static SPA
++ reverse proxy), the Node signaling server, and coturn. Commands below assume
+a fresh Ubuntu 22.04/24.04 host and `sudo` access. Replace `redclaw.dev` hosts
+and the certbot email if they differ.
 
 ### Phase 0, provisioning
 
-- Provision the VPS. Install Caddy, Node LTS, and coturn.
-- DNS: `event.redclaw.dev` and `turn.redclaw.dev` A records to the host.
-- Open firewall ports: TCP 80, 443; TCP/UDP 3478, 5349, 443 (TURN); UDP 49152-65535 (relay range).
+DNS first, so cert issuance works later: point `event.redclaw.dev` and
+`turn.redclaw.dev` A records at the host's public IP.
+
+Install Node LTS, Caddy, coturn, certbot, and git:
+
+```
+# Node LTS (NodeSource)
+curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
+sudo apt-get install -y nodejs
+
+# Caddy (official apt repo)
+sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
+  | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
+  | sudo tee /etc/apt/sources.list.d/caddy-stable.list
+sudo apt-get update
+sudo apt-get install -y caddy coturn certbot git
+```
+
+Get the code onto the box:
+
+```
+sudo git clone https://git.redclaw.dev/clawverse/livecast.git /opt/livecast
+```
+
+Open the firewall (`ufw`):
+
+```
+sudo ufw allow 80/tcp        # HTTP (Let's Encrypt, redirect to HTTPS)
+sudo ufw allow 443           # HTTPS (Caddy)
+sudo ufw allow 3478          # STUN/TURN (UDP + TCP)
+sudo ufw allow 5349          # TURN over TLS
+sudo ufw allow 49152:65535/udp   # TURN relay range
+sudo ufw enable
+```
 
 ### Phase 1, TURN/STUN
 
-- Generate the shared secret: `openssl rand -hex 32`.
-- Put it in `deploy/turnserver.conf` (`static-auth-secret`) and in `server/.env` (`TURN_SECRET`). The two must match.
-- Install the config: `sudo cp deploy/turnserver.conf /etc/turnserver.conf`, then start coturn.
-- Verify with a Trickle ICE test against `turn.redclaw.dev` that both `srflx` (STUN) and `relay` (TURN) candidates appear (AC-10).
-- Confirm TURN-over-TLS on 443 works from a locked-down network.
+Generate the shared secret, install the config, and inject the secret into the
+live config (not the repo copy). **Save the printed secret** for the signaling
+server's `.env` in Phase 2; the two must match.
+
+```
+SECRET=$(openssl rand -hex 32)
+sudo cp /opt/livecast/deploy/turnserver.conf /etc/turnserver.conf
+sudo sed -i "s/REPLACE_WITH_LONG_RANDOM_SECRET/$SECRET/" /etc/turnserver.conf
+echo "TURN_SECRET=$SECRET"   # copy this value into server/.env
+
+# coturn ships disabled on Ubuntu; enable the daemon
+sudo sed -i 's/^#TURNSERVER_ENABLED/TURNSERVER_ENABLED/' /etc/default/coturn
+```
+
+**TURN-over-TLS on 443 (decision point).** On a single public IP, Caddy owns
+TCP 443 for HTTPS, so coturn cannot also bind 443. Two options:
+
+- *Single IP (default, zero cost):* keep TURN-over-TLS on 5349 only. Comment
+  the 443 listener out: `sudo sed -i 's/^alt-tls-listening-port=443/#&/' /etc/turnserver.conf`.
+  Slightly weaker traversal through firewalls that block everything except 443.
+- *Two IPs (full PRD behavior):* attach a second IP to the host, set
+  `listening-ip` / `relay-ip` to it in `/etc/turnserver.conf`, and leave
+  `alt-tls-listening-port=443` enabled so TURN-over-TLS is reachable on 443.
+
+Obtain the TURN certificate. The deploy hook copies it into `/etc/coturn` (so
+the unprivileged coturn user can read it) and restarts coturn, now and on every
+future renewal. certbot needs port 80, so stop Caddy briefly:
+
+```
+sudo chmod +x /opt/livecast/deploy/coturn-cert-deploy-hook.sh
+sudo systemctl stop caddy
+sudo certbot certonly --standalone -d turn.redclaw.dev \
+  --non-interactive --agree-tos -m admin@redclaw.dev \
+  --deploy-hook /opt/livecast/deploy/coturn-cert-deploy-hook.sh
+sudo systemctl start caddy
+sudo systemctl enable coturn
+```
+
+Verify with a Trickle ICE test against `turn.redclaw.dev` that both `srflx`
+(STUN) and `relay` (TURN) candidates appear (AC-10), then confirm TURN-over-TLS
+works from a locked-down network.
 
 ### Phase 2, signaling
 
-- Copy `server/` to `/opt/livecast/server`, run `npm install --omit=dev`.
-- Create `/opt/livecast/server/.env` from `.env.example` with the production values.
-- Install the systemd unit: `sudo cp deploy/livecast-signaling.service /etc/systemd/system/`, then `sudo systemctl enable --now livecast-signaling`.
-- Verify `/health` returns 200 (AC-7).
+```
+cd /opt/livecast/server
+sudo npm install --omit=dev
+sudo cp .env.example .env
+sudo nano .env        # set TURN_SECRET (the value from Phase 1), TURN_HOST,
+                      # TURN_REALM = turn.redclaw.dev. Leave PORT=8080.
+
+sudo cp /opt/livecast/deploy/livecast-signaling.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now livecast-signaling
+
+curl localhost:8080/health     # expect 200 with status JSON (AC-7)
+```
 
 ### Phase 3, web app
 
-- Build: `cd web && VITE_SIGNAL_URL=wss://event.redclaw.dev/ws npm run build` (or leave it blank to derive from the origin, which also works behind the proxy).
-- Copy `web/dist` to `/var/www/livecast`.
-- Install `deploy/Caddyfile` at `/etc/caddy/Caddyfile`, then `sudo systemctl reload caddy`. Caddy auto-provisions TLS.
-- Verify HTTPS loads with no mixed-content or insecure-WebSocket warnings (AC-9).
+Build on the box (Node is installed) and let Caddy serve the static output.
+`VITE_SIGNAL_URL` is left blank so the client derives `wss://event.redclaw.dev/ws`
+from the origin, which is correct behind the proxy.
+
+```
+cd /opt/livecast/web
+npm install
+npm run build
+sudo mkdir -p /var/www/livecast
+sudo cp -r dist/* /var/www/livecast/
+
+sudo cp /opt/livecast/deploy/Caddyfile /etc/caddy/Caddyfile
+sudo systemctl reload caddy     # Caddy auto-provisions TLS for event.redclaw.dev
+```
+
+Load `https://event.redclaw.dev/listen` and `/broadcast`; confirm valid TLS and
+no mixed-content or insecure-WebSocket warnings (AC-9).
 
 ### Phase 4, cross-network validation
 
@@ -130,6 +224,9 @@ All on a single small VPS (Hetzner or Vultr). Follow the PRD roadmap phases.
 - Confirm systemd restart policy and add log rotation.
 - Add health monitoring on `/health` and on coturn.
 - Confirm TURN credentials delivered to the browser are time-limited and expire (AC-8).
+- Certificate renewal is automatic: certbot's systemd timer renews the
+  `turn.redclaw.dev` cert and the deploy hook restarts coturn; Caddy renews its
+  own cert. Verify the timer is active with `systemctl status certbot.timer`.
 - Sign off against the acceptance criteria.
 
 ## Acceptance criteria checklist
