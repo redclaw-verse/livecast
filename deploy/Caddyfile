@@ -21,8 +21,7 @@ event.redclaw.dev {
 	file_server
 }
 
-# Note: turn.redclaw.dev is NOT served by Caddy. coturn terminates its own TLS
-# using a certificate obtained by certbot (see the runbook and the certbot
-# deploy hook in deploy/coturn-cert-deploy-hook.sh). On a single-IP host Caddy
-# owns TCP 443 for HTTPS, so coturn's TURN-over-TLS uses 5349 there; see the
-# runbook for the second-IP option that restores TURN-over-TLS on 443.
+# Note: turn.redclaw.dev runs on its own node and is NOT served by Caddy. coturn
+# terminates its own TLS there using a certificate obtained by certbot (see the
+# runbook and deploy/coturn-cert-deploy-hook.sh), and owns TCP 443 for
+# TURN-over-TLS on that node.

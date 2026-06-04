@@ -87,17 +87,38 @@ Web (`web/.env`, see `.env.example`):
 
 ## Production deployment runbook
 
-A single small VPS (Hetzner or Vultr) runs everything: Caddy (TLS + static SPA
-+ reverse proxy), the Node signaling server, and coturn. Commands below assume
-a fresh Ubuntu 22.04/24.04 host and `sudo` access. Replace `redclaw.dev` hosts
-and the certbot email if they differ.
+LiveCast deploys across two nodes:
 
-### Phase 0, provisioning
+- **event node** (`event.redclaw.dev`): Caddy (TLS, static SPA, reverse proxy)
+  and the Node signaling server.
+- **turn node** (`turn.redclaw.dev`): coturn only.
 
-DNS first, so cert issuance works later: point `event.redclaw.dev` and
-`turn.redclaw.dev` A records at the host's public IP.
+Giving coturn its own node lets it own TCP 443 for TURN-over-TLS (the path that
+defeats firewalls allowing only 443) without colliding with Caddy's HTTPS.
+Commands assume fresh Ubuntu 22.04/24.04 hosts with `sudo`. Replace the
+`redclaw.dev` hosts and the certbot email if they differ.
 
-Install Node LTS, Caddy, coturn, certbot, and git:
+### Phase 0, DNS and provisioning
+
+DNS first, so cert issuance works: `event.redclaw.dev` A record to the event
+node IP, `turn.redclaw.dev` A record to the turn node IP.
+
+**Turn node** (coturn + certbot):
+
+```
+sudo apt-get update
+sudo apt-get install -y coturn certbot git
+sudo git clone https://git.redclaw.dev/clawverse/livecast.git /opt/livecast
+
+sudo ufw allow 80/tcp            # ACME cert issuance and renewal (certbot)
+sudo ufw allow 443               # TURN over TLS
+sudo ufw allow 3478              # STUN/TURN (UDP + TCP)
+sudo ufw allow 5349              # TURN over TLS (standard port)
+sudo ufw allow 49152:65535/udp   # TURN relay range
+sudo ufw enable
+```
+
+**Event node** (Node + Caddy):
 
 ```
 # Node LTS (NodeSource)
@@ -111,78 +132,59 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' \
 curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' \
   | sudo tee /etc/apt/sources.list.d/caddy-stable.list
 sudo apt-get update
-sudo apt-get install -y caddy coturn certbot git
-```
-
-Get the code onto the box:
-
-```
+sudo apt-get install -y caddy git
 sudo git clone https://git.redclaw.dev/clawverse/livecast.git /opt/livecast
-```
 
-Open the firewall (`ufw`):
-
-```
-sudo ufw allow 80/tcp        # HTTP (Let's Encrypt, redirect to HTTPS)
-sudo ufw allow 443           # HTTPS (Caddy)
-sudo ufw allow 3478          # STUN/TURN (UDP + TCP)
-sudo ufw allow 5349          # TURN over TLS
-sudo ufw allow 49152:65535/udp   # TURN relay range
+sudo ufw allow 80/tcp            # HTTP (Let's Encrypt, redirect to HTTPS)
+sudo ufw allow 443               # HTTPS (Caddy)
 sudo ufw enable
 ```
 
-### Phase 1, TURN/STUN
+### Phase 1, turn node (coturn)
 
 Generate the shared secret, install the config, and inject the secret into the
-live config (not the repo copy). **Save the printed secret** for the signaling
-server's `.env` in Phase 2; the two must match.
+live config (not the repo copy). **Save the printed secret** for the event
+node's `.env` in Phase 2; the two must match.
 
 ```
 SECRET=$(openssl rand -hex 32)
 sudo cp /opt/livecast/deploy/turnserver.conf /etc/turnserver.conf
 sudo sed -i "s/REPLACE_WITH_LONG_RANDOM_SECRET/$SECRET/" /etc/turnserver.conf
-echo "TURN_SECRET=$SECRET"   # copy this value into server/.env
+echo "TURN_SECRET=$SECRET"       # copy this into the event node's server/.env
 
 # coturn ships disabled on Ubuntu; enable the daemon
 sudo sed -i 's/^#TURNSERVER_ENABLED/TURNSERVER_ENABLED/' /etc/default/coturn
 ```
 
-**TURN-over-TLS on 443 (decision point).** On a single public IP, Caddy owns
-TCP 443 for HTTPS, so coturn cannot also bind 443. Two options:
-
-- *Single IP (default, zero cost):* keep TURN-over-TLS on 5349 only. Comment
-  the 443 listener out: `sudo sed -i 's/^alt-tls-listening-port=443/#&/' /etc/turnserver.conf`.
-  Slightly weaker traversal through firewalls that block everything except 443.
-- *Two IPs (full PRD behavior):* attach a second IP to the host, set
-  `listening-ip` / `relay-ip` to it in `/etc/turnserver.conf`, and leave
-  `alt-tls-listening-port=443` enabled so TURN-over-TLS is reachable on 443.
-
-Obtain the TURN certificate. The deploy hook copies it into `/etc/coturn` (so
-the unprivileged coturn user can read it) and restarts coturn, now and on every
-future renewal. certbot needs port 80, so stop Caddy briefly:
+Obtain the TURN certificate. coturn owns this node (no Caddy to stop), so
+certbot standalone can use port 80 directly. The deploy hook copies the cert
+into `/etc/coturn` so the unprivileged coturn user can read it, and restarts
+coturn now and on every future renewal:
 
 ```
 sudo chmod +x /opt/livecast/deploy/coturn-cert-deploy-hook.sh
-sudo systemctl stop caddy
 sudo certbot certonly --standalone -d turn.redclaw.dev \
   --non-interactive --agree-tos -m admin@redclaw.dev \
   --deploy-hook /opt/livecast/deploy/coturn-cert-deploy-hook.sh
-sudo systemctl start caddy
-sudo systemctl enable coturn
+sudo systemctl enable --now coturn
 ```
+
+`alt-tls-listening-port=443` stays enabled in `turnserver.conf`: with coturn
+alone on this node there is no conflict, so TURN-over-TLS is reachable on 443.
 
 Verify with a Trickle ICE test against `turn.redclaw.dev` that both `srflx`
 (STUN) and `relay` (TURN) candidates appear (AC-10), then confirm TURN-over-TLS
-works from a locked-down network.
+on 443 works from a locked-down network.
 
-### Phase 2, signaling
+### Phase 2, event node (signaling)
 
 ```
 cd /opt/livecast/server
 sudo npm install --omit=dev
 sudo cp .env.example .env
-sudo nano .env        # set TURN_SECRET (the value from Phase 1), TURN_HOST,
-                      # TURN_REALM = turn.redclaw.dev. Leave PORT=8080.
+sudo nano .env        # set TURN_SECRET (the value from Phase 1),
+                      # TURN_HOST=turn.redclaw.dev, TURN_REALM=turn.redclaw.dev.
+                      # Leave PORT=8080.
 
 sudo cp /opt/livecast/deploy/livecast-signaling.service /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -191,7 +193,7 @@ sudo systemctl enable --now livecast-signaling
 curl localhost:8080/health     # expect 200 with status JSON (AC-7)
 ```
 
-### Phase 3, web app
+### Phase 3, event node (web app + Caddy)
 
 Build on the box (Node is installed) and let Caddy serve the static output.
 `VITE_SIGNAL_URL` is left blank so the client derives `wss://event.redclaw.dev/ws`
