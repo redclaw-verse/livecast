@@ -1,0 +1,27 @@
+# systemd unit for the LiveCast signaling server (PRD section 6.7).
+#
+# Install:
+#   sudo cp deploy/livecast-signaling.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now livecast-signaling
+#
+# Logs:  journalctl -u livecast-signaling -f
+# The EnvironmentFile holds PORT, TURN_SECRET, TURN_REALM, TURN_HOST, etc.
+
+[Unit]
+Description=LiveCast signaling server (WebRTC handshake relay + ephemeral TURN creds)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/livecast/server
+EnvironmentFile=/opt/livecast/server/.env
+ExecStart=/usr/bin/node /opt/livecast/server/index.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

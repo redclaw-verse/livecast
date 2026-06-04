@@ -1,0 +1,294 @@
+// LiveCast signaling server.
+//
+// Responsibilities (PRD section 4.3):
+//   - Relay the WebRTC handshake (SDP offers/answers, ICE candidates) between a
+//     single broadcaster and an arbitrary set of listeners, routed by listener id.
+//   - Track single-channel live state and notify listeners on change.
+//   - GET /health  -> JSON status including broadcaster online state.
+//   - GET /ice     -> iceServers config with ephemeral, time-limited TURN creds.
+//
+// Audio never passes through this server. It only brokers the connection.
+
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { WebSocketServer } from "ws";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Minimal .env loader (no dependency). Real env vars always win.
+loadEnvFile(path.join(__dirname, ".env"));
+
+const PORT = parseInt(process.env.PORT || "8080", 10);
+const TURN_HOST = process.env.TURN_HOST || "turn.redclaw.dev";
+const STUN_HOST = process.env.STUN_HOST || "stun.l.google.com:19302";
+const TURN_SECRET = process.env.TURN_SECRET || "";
+const TURN_REALM = process.env.TURN_REALM || TURN_HOST;
+const TURN_TTL_SECONDS = parseInt(process.env.TURN_TTL_SECONDS || "43200", 10);
+
+const startedAt = Date.now();
+
+// ---------------------------------------------------------------------------
+// Channel state (single channel, single broadcaster).
+// ---------------------------------------------------------------------------
+let broadcaster = null; // the broadcaster WebSocket, or null when offline
+const listeners = new Map(); // listenerId -> WebSocket
+
+let nextListenerId = 1;
+
+function send(socket, obj) {
+  if (socket && socket.readyState === socket.OPEN) {
+    socket.send(JSON.stringify(obj));
+  }
+}
+
+function broadcastToListeners(obj) {
+  for (const socket of listeners.values()) {
+    send(socket, obj);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ephemeral TURN credentials (PRD sections 6.4, 6.5).
+// coturn use-auth-secret / REST mechanism:
+//   username   = <unix expiry timestamp>
+//   credential = base64( HMAC-SHA1( static-auth-secret, username ) )
+// The static secret stays on the server and never reaches the browser.
+// ---------------------------------------------------------------------------
+function buildIceServers() {
+  if (!TURN_SECRET) {
+    // Local-development fallback: public STUN only, no TURN relay.
+    return {
+      iceServers: [{ urls: `stun:${STUN_HOST}` }],
+      iceTransportPolicy: "all",
+      turn: false,
+    };
+  }
+
+  const expiry = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
+  const username = String(expiry);
+  const credential = crypto
+    .createHmac("sha1", TURN_SECRET)
+    .update(username)
+    .digest("base64");
+
+  return {
+    iceServers: [
+      { urls: `stun:${TURN_HOST}:3478` },
+      {
+        urls: [
+          `turn:${TURN_HOST}:3478?transport=udp`,
+          `turn:${TURN_HOST}:3478?transport=tcp`,
+          `turns:${TURN_HOST}:443?transport=tcp`,
+        ],
+        username,
+        credential,
+      },
+    ],
+    iceTransportPolicy: "all",
+    turn: true,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// HTTP server: /health and /ice. Everything else 404s.
+// ---------------------------------------------------------------------------
+const httpServer = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+
+  // Permissive CORS: /ice creds are public and short-lived; /health is status.
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  if (url.pathname === "/health") {
+    sendJson(res, 200, {
+      status: "ok",
+      broadcasterOnline: broadcaster !== null,
+      listeners: listeners.size,
+      uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
+    });
+    return;
+  }
+
+  if (url.pathname === "/ice") {
+    const config = buildIceServers();
+    sendJson(res, 200, { iceServers: config.iceServers, iceTransportPolicy: config.iceTransportPolicy });
+    return;
+  }
+
+  sendJson(res, 404, { error: "not found" });
+});
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body),
+    "Cache-Control": "no-store",
+  });
+  res.end(body);
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket signaling on path /ws.
+// ---------------------------------------------------------------------------
+const wss = new WebSocketServer({ noServer: true });
+
+httpServer.on("upgrade", (req, socket, head) => {
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  if (url.pathname !== "/ws") {
+    socket.destroy();
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    wss.emit("connection", ws, req);
+  });
+});
+
+wss.on("connection", (ws) => {
+  ws.role = null; // "broadcaster" | "listener", set on register
+  ws.listenerId = null;
+  ws.isAlive = true;
+  ws.on("pong", () => {
+    ws.isAlive = true;
+  });
+
+  ws.on("message", (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      send(ws, { type: "error", error: "invalid-json" });
+      return;
+    }
+    handleMessage(ws, msg);
+  });
+
+  ws.on("close", () => handleClose(ws));
+  ws.on("error", () => {}); // closing is handled by the close event
+});
+
+function handleMessage(ws, msg) {
+  switch (msg.type) {
+    case "register-broadcaster": {
+      if (broadcaster && broadcaster !== ws) {
+        // Single channel only (PRD non-goal: multi-broadcaster).
+        send(ws, { type: "error", error: "broadcaster-exists" });
+        return;
+      }
+      broadcaster = ws;
+      ws.role = "broadcaster";
+      send(ws, { type: "registered", role: "broadcaster", listeners: listeners.size });
+      broadcastToListeners({ type: "broadcaster-online" });
+      // Ask the broadcaster to offer to listeners already waiting.
+      for (const id of listeners.keys()) {
+        send(ws, { type: "listener-wants-offer", listenerId: id });
+      }
+      break;
+    }
+
+    case "register-listener": {
+      const id = nextListenerId++;
+      ws.role = "listener";
+      ws.listenerId = id;
+      listeners.set(id, ws);
+      send(ws, { type: "welcome", id, broadcasterOnline: broadcaster !== null });
+      if (broadcaster) {
+        send(broadcaster, { type: "listener-wants-offer", listenerId: id });
+      }
+      break;
+    }
+
+    case "offer": {
+      // From broadcaster to a specific listener.
+      if (ws.role !== "broadcaster") return;
+      const target = listeners.get(msg.listenerId);
+      send(target, { type: "offer", sdp: msg.sdp });
+      break;
+    }
+
+    case "answer": {
+      // From a listener back to the broadcaster.
+      if (ws.role !== "listener") return;
+      send(broadcaster, { type: "answer", listenerId: ws.listenerId, sdp: msg.sdp });
+      break;
+    }
+
+    case "ice-candidate": {
+      if (ws.role === "broadcaster") {
+        const target = listeners.get(msg.listenerId);
+        send(target, { type: "ice-candidate", candidate: msg.candidate });
+      } else if (ws.role === "listener") {
+        send(broadcaster, {
+          type: "ice-candidate",
+          listenerId: ws.listenerId,
+          candidate: msg.candidate,
+        });
+      }
+      break;
+    }
+
+    default:
+      send(ws, { type: "error", error: "unknown-type" });
+  }
+}
+
+function handleClose(ws) {
+  if (ws.role === "broadcaster" && broadcaster === ws) {
+    broadcaster = null;
+    broadcastToListeners({ type: "broadcaster-offline" });
+  } else if (ws.role === "listener" && ws.listenerId !== null) {
+    listeners.delete(ws.listenerId);
+    send(broadcaster, { type: "listener-left", listenerId: ws.listenerId });
+  }
+}
+
+// Heartbeat: drop sockets that stop responding (PRD reliability).
+const heartbeat = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (ws.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, 30_000);
+
+wss.on("close", () => clearInterval(heartbeat));
+
+// ---------------------------------------------------------------------------
+httpServer.listen(PORT, () => {
+  console.log(`[livecast] signaling listening on :${PORT}  (ws path /ws)`);
+  if (!TURN_SECRET) {
+    console.warn(
+      "[livecast] TURN_SECRET is not set. /ice serves public STUN only " +
+        "(local-dev fallback). Set TURN_SECRET for production TURN relay."
+    );
+  } else {
+    console.log(`[livecast] TURN enabled for realm ${TURN_REALM} (ttl ${TURN_TTL_SECONDS}s)`);
+  }
+});
+
+function loadEnvFile(file) {
+  if (!fs.existsSync(file)) return;
+  for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+    const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*)\s*$/);
+    if (!m) continue;
+    const key = m[1];
+    let val = m[2];
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1);
+    }
+    if (process.env[key] === undefined) process.env[key] = val;
+  }
+}

@@ -1,0 +1,32 @@
+# LiveCast reverse proxy (PRD section 6.1, 6.2).
+#
+# Caddy terminates TLS (auto Let's Encrypt), serves the static SPA build, and
+# reverse-proxies the signaling WebSocket (/ws) and the ICE endpoint (/ice) to
+# the Node signaling process on the internal port 8080.
+#
+# Deploy: copy the built web/dist to /var/www/livecast and place this file at
+# /etc/caddy/Caddyfile, then `systemctl reload caddy`.
+
+event.redclaw.dev {
+	encode zstd gzip
+
+	# Signaling WebSocket and ICE credential endpoint to the Node server.
+	@signaling path /ws /ice /health
+	reverse_proxy @signaling 127.0.0.1:8080
+
+	# Everything else is the static SPA. try_files makes client-side routing
+	# (/broadcast, /listen) resolve to index.html.
+	root * /var/www/livecast
+	try_files {path} /index.html
+	file_server
+}
+
+# Optional: if TURN-over-TLS terminates with a cert Caddy manages, having this
+# block makes Caddy obtain and renew the certificate for turn.redclaw.dev.
+# coturn then reads the cert/key files directly (see turnserver.conf).
+turn.redclaw.dev {
+	tls {
+		on_demand
+	}
+	respond "LiveCast TURN host" 200
+}
