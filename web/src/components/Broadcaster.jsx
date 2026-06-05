@@ -6,7 +6,7 @@ import { Button } from "./ui/button.jsx";
 import { Card, CardContent } from "./ui/card.jsx";
 import { cn } from "../lib/utils.js";
 
-const TRANSCRIBE_INTERVAL_MS = 5000;
+const TRANSCRIBE_INTERVAL_MS = 3000;
 
 // Broadcaster page (PRD 4.1) plus near-live transcription, session recording,
 // and markers. One mic stream feeds the listeners (WebRTC), the level meter,
