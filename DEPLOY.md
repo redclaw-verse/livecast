@@ -143,9 +143,10 @@ echo | openssl s_client -connect turn.redclaw.dev:443 -servername turn.redclaw.d
 # current shell, read it back from your secret store first.
 U=$(( $(date +%s) + 3600 ))
 C=$(printf '%s' "$U" | openssl dgst -sha1 -hmac "$SECRET" -binary | openssl base64)
-turnutils_uclient -v -u "$U" -w "$C" -p 3478 turn.redclaw.dev
-# Expect a successful run ending with non-zero "Total transmit" and
-# "Total received" byte counters, which means a relay was allocated and used.
+turnutils_uclient -y -v -u "$U" -w "$C" -p 3478 turn.redclaw.dev
+# The -y flag makes the client relay to itself (no separate peer needed).
+# Expect a run ending with "Total lost packets 0", which means a relay was
+# allocated and traffic flowed through it.
 ```
 
 If `turnutils_uclient` is missing, install `coturn` brought it in as

@@ -27,6 +27,13 @@ const STUN_HOST = process.env.STUN_HOST || "stun.l.google.com:19302";
 const TURN_SECRET = process.env.TURN_SECRET || "";
 const TURN_REALM = process.env.TURN_REALM || TURN_HOST;
 const TURN_TTL_SECONDS = parseInt(process.env.TURN_TTL_SECONDS || "43200", 10);
+// TURN ports. TURN_TLS_PORT="0" omits the turns: (TLS) entry, for deployments
+// where coturn cannot own 443 and TURN-over-TLS is not configured.
+const TURN_PORT = process.env.TURN_PORT || "3478";
+const TURN_TLS_PORT = process.env.TURN_TLS_PORT || "443";
+// Optional: serve the built SPA from this directory (single-process production
+// deployment behind a reverse proxy). Unset in dev, where Vite serves the SPA.
+const STATIC_DIR = process.env.STATIC_DIR || "";
 
 const startedAt = Date.now();
 
@@ -74,18 +81,18 @@ function buildIceServers() {
     .update(username)
     .digest("base64");
 
+  const turnUrls = [
+    `turn:${TURN_HOST}:${TURN_PORT}?transport=udp`,
+    `turn:${TURN_HOST}:${TURN_PORT}?transport=tcp`,
+  ];
+  if (TURN_TLS_PORT && TURN_TLS_PORT !== "0") {
+    turnUrls.push(`turns:${TURN_HOST}:${TURN_TLS_PORT}?transport=tcp`);
+  }
+
   return {
     iceServers: [
-      { urls: `stun:${TURN_HOST}:3478` },
-      {
-        urls: [
-          `turn:${TURN_HOST}:3478?transport=udp`,
-          `turn:${TURN_HOST}:3478?transport=tcp`,
-          `turns:${TURN_HOST}:443?transport=tcp`,
-        ],
-        username,
-        credential,
-      },
+      { urls: `stun:${TURN_HOST}:${TURN_PORT}` },
+      { urls: turnUrls, username, credential },
     ],
     iceTransportPolicy: "all",
     turn: true,
@@ -122,6 +129,13 @@ const httpServer = http.createServer((req, res) => {
     return;
   }
 
+  // Serve the built SPA when STATIC_DIR is configured (production single
+  // process). Otherwise everything else is a 404.
+  if (STATIC_DIR && (req.method === "GET" || req.method === "HEAD")) {
+    serveStatic(req, res, url.pathname);
+    return;
+  }
+
   sendJson(res, 404, { error: "not found" });
 });
 
@@ -133,6 +147,63 @@ function sendJson(res, status, obj) {
     "Cache-Control": "no-store",
   });
   res.end(body);
+}
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".webp": "image/webp",
+  ".woff2": "font/woff2",
+  ".map": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+// Minimal static file server with SPA fallback. Resolves within STATIC_DIR and
+// rejects path traversal; unknown paths fall back to index.html so client-side
+// routes (/broadcast, /listen) work on reload.
+function serveStatic(req, res, pathname) {
+  const root = path.resolve(STATIC_DIR);
+  const decoded = decodeURIComponent(pathname);
+  let filePath = path.resolve(root, "." + decoded);
+  if (filePath !== root && !filePath.startsWith(root + path.sep)) {
+    sendJson(res, 403, { error: "forbidden" });
+    return;
+  }
+
+  fs.stat(filePath, (err, stat) => {
+    if (!err && stat.isDirectory()) {
+      filePath = path.join(filePath, "index.html");
+    }
+    fs.readFile(filePath, (readErr, data) => {
+      if (readErr) {
+        // SPA fallback: hand back index.html for unknown routes.
+        fs.readFile(path.join(root, "index.html"), (fbErr, html) => {
+          if (fbErr) {
+            sendJson(res, 404, { error: "not found" });
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end(req.method === "HEAD" ? undefined : html);
+        });
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      const isAsset = filePath.includes(`${path.sep}assets${path.sep}`);
+      res.writeHead(200, {
+        "Content-Type": MIME[ext] || "application/octet-stream",
+        // Vite fingerprints asset filenames, so they can cache aggressively.
+        "Cache-Control": isAsset ? "public, max-age=31536000, immutable" : "no-cache",
+      });
+      res.end(req.method === "HEAD" ? undefined : data);
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------

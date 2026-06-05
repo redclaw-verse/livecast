@@ -157,7 +157,7 @@ echo | openssl s_client -connect turn.redclaw.dev:443 -servername turn.redclaw.d
 # Headless relay test with a minted ephemeral credential:
 U=$(( $(date +%s) + 3600 ))
 C=$(printf '%s' "$U" | openssl dgst -sha1 -hmac "$SECRET" -binary | openssl base64)
-turnutils_uclient -v -u "$U" -w "$C" -p 3478 turn.redclaw.dev   # expect non-zero transmit/receive
+turnutils_uclient -y -u "$U" -w "$C" -p 3478 turn.redclaw.dev   # expect "Total lost packets 0"
 ```
 
 ---
