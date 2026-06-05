@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { Signaling, fetchIceServers } from "../lib/signaling.js";
+import { fmtClock } from "../lib/capture.js";
 import { Button } from "./ui/button.jsx";
 import { Card, CardContent } from "./ui/card.jsx";
 import { cn } from "../lib/utils.js";
@@ -10,6 +11,7 @@ export default function Listener() {
   const [connected, setConnected] = useState(false); // has the user tapped Connect
   const [phase, setPhase] = useState("offline"); // offline | connecting | live
   const [reconnecting, setReconnecting] = useState(false);
+  const [captions, setCaptions] = useState([]); // {offsetMs, text}
 
   const sig = useRef(null);
   const pcRef = useRef(null);
@@ -178,6 +180,11 @@ export default function Listener() {
       notifiedThisSession.current = false;
       closePeer();
       setPhase("offline");
+      setCaptions([]);
+    });
+
+    s.on("transcript", (m) => {
+      if (m.text) setCaptions((c) => [...c, { offsetMs: m.offsetMs, text: m.text }]);
     });
 
     s.on("offer", (m) => {
@@ -253,6 +260,8 @@ export default function Listener() {
         </CardContent>
       </Card>
 
+      {connected && captions.length > 0 ? <CaptionsPanel captions={captions} /> : null}
+
       {/* Hidden audio sink for the incoming stream (FR-L3). */}
       <audio ref={audioEl} autoPlay playsInline className="hidden" />
 
@@ -260,6 +269,29 @@ export default function Listener() {
         Audio plays automatically once the broadcast is live. Keep this tab open.
       </p>
     </div>
+  );
+}
+
+function CaptionsPanel({ captions }) {
+  const endRef = useRef(null);
+  useEffect(() => {
+    endRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [captions]);
+  return (
+    <Card className="w-full">
+      <CardContent className="py-5">
+        <span className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Live captions</span>
+        <div className="mt-2 max-h-48 space-y-2 overflow-y-auto pr-1 text-sm">
+          {captions.map((c, i) => (
+            <p key={i} className="leading-snug">
+              <span className="mr-2 tabular-nums text-xs text-neutral-600">{fmtClock(c.offsetMs)}</span>
+              <span className="text-neutral-200">{c.text}</span>
+            </p>
+          ))}
+          <div ref={endRef} />
+        </div>
+      </CardContent>
+    </Card>
   );
 }
 

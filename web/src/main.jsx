@@ -7,12 +7,14 @@ import {
 } from "react-router-dom";
 import Broadcaster from "./components/Broadcaster.jsx";
 import Listener from "./components/Listener.jsx";
+import Recordings from "./components/Recordings.jsx";
 import "./index.css";
 
 const router = createBrowserRouter([
   { path: "/", element: <Navigate to="/listen" replace /> },
   { path: "/broadcast", element: <Broadcaster /> },
   { path: "/listen", element: <Listener /> },
+  { path: "/recordings", element: <Recordings /> },
   { path: "*", element: <Navigate to="/listen" replace /> },
 ]);
 

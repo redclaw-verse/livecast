@@ -35,6 +35,17 @@ const TURN_TLS_PORT = process.env.TURN_TLS_PORT || "443";
 // deployment behind a reverse proxy). Unset in dev, where Vite serves the SPA.
 const STATIC_DIR = process.env.STATIC_DIR || "";
 
+// Groq transcription (OpenAI-compatible audio endpoint). The key stays here and
+// never reaches the browser; the broadcaster posts audio windows to /transcribe.
+const GROQ_API_KEY = process.env.GROQ_API_KEY || "";
+const GROQ_MODEL = process.env.GROQ_MODEL || "whisper-large-v3-turbo";
+const GROQ_LANGUAGE = process.env.GROQ_LANGUAGE || ""; // optional ISO code, e.g. "en"
+const GROQ_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
+
+// Where saved recordings (audio + markers JSON sidecar) live.
+const RECORDINGS_DIR = process.env.RECORDINGS_DIR || path.join(__dirname, "recordings");
+const MAX_UPLOAD_BYTES = parseInt(process.env.MAX_UPLOAD_BYTES || "209715200", 10); // 200 MB
+
 const startedAt = Date.now();
 
 // ---------------------------------------------------------------------------
@@ -55,6 +66,12 @@ function broadcastToListeners(obj) {
   for (const socket of listeners.values()) {
     send(socket, obj);
   }
+}
+
+// Transcript goes to every listener (live captions) and back to the broadcaster.
+function broadcastTranscript(obj) {
+  broadcastToListeners(obj);
+  send(broadcaster, obj);
 }
 
 // ---------------------------------------------------------------------------
@@ -102,11 +119,13 @@ function buildIceServers() {
 // ---------------------------------------------------------------------------
 // HTTP server: /health and /ice. Everything else 404s.
 // ---------------------------------------------------------------------------
-const httpServer = http.createServer((req, res) => {
+const httpServer = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
 
   // Permissive CORS: /ice creds are public and short-lived; /health is status.
   res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   if (req.method === "OPTIONS") {
     res.writeHead(204);
     res.end();
@@ -118,6 +137,7 @@ const httpServer = http.createServer((req, res) => {
       status: "ok",
       broadcasterOnline: broadcaster !== null,
       listeners: listeners.size,
+      transcription: GROQ_API_KEY ? "enabled" : "disabled",
       uptimeSeconds: Math.floor((Date.now() - startedAt) / 1000),
     });
     return;
@@ -127,6 +147,31 @@ const httpServer = http.createServer((req, res) => {
     const config = buildIceServers();
     sendJson(res, 200, { iceServers: config.iceServers, iceTransportPolicy: config.iceTransportPolicy });
     return;
+  }
+
+  if (url.pathname === "/transcribe" && req.method === "POST") {
+    await handleTranscribe(req, res, url);
+    return;
+  }
+
+  // Recordings: upload audio, attach markers, list, fetch audio and markers.
+  if (url.pathname === "/recordings" && req.method === "POST") {
+    await handleRecordingUpload(req, res, url);
+    return;
+  }
+  if (url.pathname === "/recordings" && req.method === "GET") {
+    await handleRecordingList(res);
+    return;
+  }
+  const recMatch = url.pathname.match(/^\/recordings\/([A-Za-z0-9_-]+)(\/markers)?$/);
+  if (recMatch) {
+    const id = recMatch[1];
+    if (recMatch[2]) {
+      if (req.method === "POST") return void (await handleMarkersUpload(req, res, id));
+      if (req.method === "GET") return void (await handleMarkersGet(res, id));
+    } else if (req.method === "GET") {
+      return void (await handleRecordingGet(req, res, id));
+    }
   }
 
   // Serve the built SPA when STATIC_DIR is configured (production single
@@ -204,6 +249,232 @@ function serveStatic(req, res, pathname) {
       res.end(req.method === "HEAD" ? undefined : data);
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// Transcription (Groq) and recordings.
+// ---------------------------------------------------------------------------
+const AUDIO_MIME = {
+  webm: "audio/webm",
+  ogg: "audio/ogg",
+  mp4: "audio/mp4",
+  m4a: "audio/mp4",
+  wav: "audio/wav",
+  mp3: "audio/mpeg",
+};
+
+function readBody(req, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (c) => {
+      size += c.length;
+      if (size > maxBytes) {
+        reject(new Error("too-large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+// Forward an audio buffer to Groq's Whisper endpoint and return the text.
+async function transcribeWithGroq(buffer, filename, mime) {
+  const form = new FormData();
+  form.append("file", new Blob([buffer], { type: mime }), filename);
+  form.append("model", GROQ_MODEL);
+  form.append("response_format", "json");
+  form.append("temperature", "0");
+  if (GROQ_LANGUAGE) form.append("language", GROQ_LANGUAGE);
+
+  const resp = await fetch(GROQ_URL, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${GROQ_API_KEY}` },
+    body: form,
+  });
+  if (!resp.ok) {
+    const t = await resp.text().catch(() => "");
+    throw new Error(`groq ${resp.status}: ${t.slice(0, 200)}`);
+  }
+  const data = await resp.json();
+  return (data.text || "").trim();
+}
+
+async function handleTranscribe(req, res, url) {
+  if (!GROQ_API_KEY) {
+    sendJson(res, 503, { error: "transcription-disabled" });
+    return;
+  }
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    sendJson(res, 413, { error: "too-large" });
+    return;
+  }
+  if (!body.length) {
+    sendJson(res, 400, { error: "empty" });
+    return;
+  }
+  const offsetMs = parseInt(url.searchParams.get("offset") || "0", 10) || 0;
+  const mime = req.headers["content-type"] || "audio/wav";
+  const ext = mime.includes("webm") ? "webm" : mime.includes("mp4") || mime.includes("m4a") ? "m4a" : "wav";
+  try {
+    const text = await transcribeWithGroq(body, `chunk.${ext}`, mime);
+    if (text) broadcastTranscript({ type: "transcript", offsetMs, text, ts: Date.now() });
+    sendJson(res, 200, { text, offsetMs });
+  } catch (e) {
+    console.warn("[transcribe]", e.message);
+    sendJson(res, 502, { error: "transcription-failed" });
+  }
+}
+
+function ensureRecordingsDir() {
+  fs.mkdirSync(RECORDINGS_DIR, { recursive: true });
+}
+
+function newRecordingId() {
+  return `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+}
+
+async function handleRecordingUpload(req, res, url) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch {
+    sendJson(res, 413, { error: "too-large" });
+    return;
+  }
+  if (!body.length) {
+    sendJson(res, 400, { error: "empty" });
+    return;
+  }
+  let ext = (url.searchParams.get("ext") || "webm").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!AUDIO_MIME[ext]) ext = "webm";
+  const id = newRecordingId();
+  ensureRecordingsDir();
+  fs.writeFileSync(path.join(RECORDINGS_DIR, `${id}.${ext}`), body);
+  const meta = {
+    id,
+    ext,
+    createdAt: new Date().toISOString(),
+    startedAt: url.searchParams.get("startedAt") || null,
+    durationMs: parseInt(url.searchParams.get("durationMs") || "0", 10) || null,
+    sizeBytes: body.length,
+    markers: [],
+    transcript: [],
+  };
+  fs.writeFileSync(path.join(RECORDINGS_DIR, `${id}.json`), JSON.stringify(meta, null, 2));
+  sendJson(res, 200, { id });
+}
+
+async function handleMarkersUpload(req, res, id) {
+  const metaPath = path.join(RECORDINGS_DIR, `${id}.json`);
+  if (!fs.existsSync(metaPath)) {
+    sendJson(res, 404, { error: "not-found" });
+    return;
+  }
+  let body;
+  try {
+    body = await readBody(req, 8_000_000);
+  } catch {
+    sendJson(res, 413, { error: "too-large" });
+    return;
+  }
+  let incoming;
+  try {
+    incoming = JSON.parse(body.toString("utf8"));
+  } catch {
+    sendJson(res, 400, { error: "bad-json" });
+    return;
+  }
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  if (Array.isArray(incoming.markers)) meta.markers = incoming.markers;
+  if (Array.isArray(incoming.transcript)) meta.transcript = incoming.transcript;
+  if (incoming.durationMs) meta.durationMs = incoming.durationMs;
+  if (incoming.title) meta.title = String(incoming.title).slice(0, 200);
+  fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  sendJson(res, 200, { ok: true, id });
+}
+
+async function handleRecordingList(res) {
+  ensureRecordingsDir();
+  const items = fs
+    .readdirSync(RECORDINGS_DIR)
+    .filter((f) => f.endsWith(".json"))
+    .map((f) => {
+      try {
+        const m = JSON.parse(fs.readFileSync(path.join(RECORDINGS_DIR, f), "utf8"));
+        return {
+          id: m.id,
+          title: m.title || null,
+          createdAt: m.createdAt,
+          durationMs: m.durationMs,
+          sizeBytes: m.sizeBytes,
+          ext: m.ext,
+          markerCount: (m.markers || []).length,
+          transcriptCount: (m.transcript || []).length,
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter(Boolean)
+    .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+  sendJson(res, 200, { recordings: items });
+}
+
+async function handleMarkersGet(res, id) {
+  const metaPath = path.join(RECORDINGS_DIR, `${id}.json`);
+  if (!fs.existsSync(metaPath)) {
+    sendJson(res, 404, { error: "not-found" });
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(fs.readFileSync(metaPath));
+}
+
+// Stream the recorded audio with HTTP range support so the review player can seek.
+async function handleRecordingGet(req, res, id) {
+  const metaPath = path.join(RECORDINGS_DIR, `${id}.json`);
+  if (!fs.existsSync(metaPath)) {
+    sendJson(res, 404, { error: "not-found" });
+    return;
+  }
+  const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+  const audioPath = path.join(RECORDINGS_DIR, `${id}.${meta.ext}`);
+  if (!fs.existsSync(audioPath)) {
+    sendJson(res, 404, { error: "no-audio" });
+    return;
+  }
+  const stat = fs.statSync(audioPath);
+  const type = AUDIO_MIME[meta.ext] || "application/octet-stream";
+  const range = req.headers.range;
+  if (range) {
+    const m = /bytes=(\d*)-(\d*)/.exec(range);
+    let start = m && m[1] ? parseInt(m[1], 10) : 0;
+    let end = m && m[2] ? parseInt(m[2], 10) : stat.size - 1;
+    if (isNaN(start) || start < 0) start = 0;
+    if (isNaN(end) || end >= stat.size) end = stat.size - 1;
+    if (start > end) {
+      res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+    res.writeHead(206, {
+      "Content-Type": type,
+      "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+      "Accept-Ranges": "bytes",
+      "Content-Length": end - start + 1,
+    });
+    fs.createReadStream(audioPath, { start, end }).pipe(res);
+  } else {
+    res.writeHead(200, { "Content-Type": type, "Content-Length": stat.size, "Accept-Ranges": "bytes" });
+    fs.createReadStream(audioPath).pipe(res);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +616,10 @@ httpServer.listen(PORT, () => {
   } else {
     console.log(`[livecast] TURN enabled for realm ${TURN_REALM} (ttl ${TURN_TTL_SECONDS}s)`);
   }
+  console.log(
+    `[livecast] transcription ${GROQ_API_KEY ? `enabled (${GROQ_MODEL})` : "disabled (set GROQ_API_KEY)"}; ` +
+      `recordings dir ${RECORDINGS_DIR}`
+  );
 });
 
 function loadEnvFile(file) {
